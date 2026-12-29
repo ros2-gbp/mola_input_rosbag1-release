@@ -15,11 +15,20 @@
 #include <sensor_msgs/PointField.h>
 
 #include <cmath>
+#include <cstring>
 
 using namespace mrpt::maps;
 
 namespace
 {
+template <typename T>
+T unaligned_load(const unsigned char* p)
+{
+  T v;
+  std::memcpy(&v, p, sizeof(T));
+  return v;
+}
+
 bool check_field(
     const sensor_msgs::PointField& input_field,
     std::string check_name,
@@ -50,10 +59,27 @@ void get_float_from_field(
 {
   if (field != nullptr)
   {
-    if (field->datatype == sensor_msgs::PointField::FLOAT32)
-      output = *(reinterpret_cast<const float*>(&data[field->offset]));
-    else
-      output = (float)(*(reinterpret_cast<const double*>(&data[field->offset])));
+    switch (field->datatype)
+    {
+      case sensor_msgs::PointField::FLOAT32:
+        output = unaligned_load<float>(&data[field->offset]);
+        break;
+      case sensor_msgs::PointField::FLOAT64:
+        output = static_cast<float>(unaligned_load<double>(&data[field->offset]));
+        break;
+      case sensor_msgs::PointField::UINT32:
+        output = static_cast<float>(unaligned_load<uint32_t>(&data[field->offset]));
+        break;
+      case sensor_msgs::PointField::UINT16:
+        output = static_cast<float>(unaligned_load<uint16_t>(&data[field->offset]));
+        break;
+      case sensor_msgs::PointField::UINT8:
+        output = static_cast<float>(data[field->offset]);
+        break;
+      default:
+        output = 0;
+        break;
+    }
   }
   else
     output = 0.0;
@@ -170,18 +196,63 @@ bool mrpt::ros1bridge::fromROS(const sensor_msgs::PointCloud2& msg, CGenericPoin
 
   if (incompatible || (!x_field || !y_field || !z_field)) return false;
 
-  if (i_field) obj.registerField_float(CPointsMap::POINT_FIELD_INTENSITY);
-  if (r_field) obj.registerField_uint16(CPointsMap::POINT_FIELD_RING_ID);
-  if (t_field) obj.registerField_float(CPointsMap::POINT_FIELD_TIMESTAMP);
+  // The map may have the fields already, from former messages, but not with another type:
+  const auto hasAsAnotherType = [&obj](const std::string& name, const void* buffer)
+  { return obj.hasPointField(name) && buffer == nullptr; };
 
-  obj.resize(num_points);
+  if ((i_field && hasAsAnotherType(
+                      CPointsMap::POINT_FIELD_INTENSITY,
+                      obj.getPointsBufferRef_float_field(CPointsMap::POINT_FIELD_INTENSITY))) ||
+      (r_field && hasAsAnotherType(
+                      CPointsMap::POINT_FIELD_RING_ID,
+                      obj.getPointsBufferRef_uint16_field(CPointsMap::POINT_FIELD_RING_ID))) ||
+      (t_field && hasAsAnotherType(
+                      CPointsMap::POINT_FIELD_TIMESTAMP,
+                      obj.getPointsBufferRef_float_field(CPointsMap::POINT_FIELD_TIMESTAMP))))
+  {
+    return false;
+  }
+
+  if (i_field && !obj.hasPointField(CPointsMap::POINT_FIELD_INTENSITY))
+  {
+    obj.registerField_float(CPointsMap::POINT_FIELD_INTENSITY);
+  }
+  if (r_field && !obj.hasPointField(CPointsMap::POINT_FIELD_RING_ID))
+  {
+    obj.registerField_uint16(CPointsMap::POINT_FIELD_RING_ID);
+  }
+  if (t_field && !obj.hasPointField(CPointsMap::POINT_FIELD_TIMESTAMP))
+  {
+    obj.registerField_float(CPointsMap::POINT_FIELD_TIMESTAMP);
+  }
+
+  // The new points go after those already in the map:
+  const size_t firstNewPoint = obj.size();
+  obj.resize(firstNewPoint + num_points);
 
   // Absolute per-point stamps are re-based on the message header stamp, so
   // that t=0 always means the observation timestamp (set from the header
   // below), whatever the storage order of the points.
   const double headerStamp = msg.header.stamp.toSec();
 
-  unsigned int idx = 0;
+  // The buffer of each field, looked up by name once instead of once per point:
+  float* i_buf = nullptr;
+  uint16_t* r_buf = nullptr;
+  float* t_buf = nullptr;
+  if (i_field)
+  {
+    i_buf = obj.getPointsBufferRef_float_field(CPointsMap::POINT_FIELD_INTENSITY)->data();
+  }
+  if (r_field)
+  {
+    r_buf = obj.getPointsBufferRef_uint16_field(CPointsMap::POINT_FIELD_RING_ID)->data();
+  }
+  if (t_field)
+  {
+    t_buf = obj.getPointsBufferRef_float_field(CPointsMap::POINT_FIELD_TIMESTAMP)->data();
+  }
+
+  size_t idx = firstNewPoint;
   for (unsigned int row = 0; row < msg.height; ++row)
   {
     const unsigned char* row_data = &msg.data[row * msg.row_step];
@@ -199,13 +270,13 @@ bool mrpt::ros1bridge::fromROS(const sensor_msgs::PointCloud2& msg, CGenericPoin
       {
         float i;
         get_float_from_field(i_field, msg_data, i);
-        obj.setPointField_float(idx, CPointsMap::POINT_FIELD_INTENSITY, i);
+        i_buf[idx] = i;
       }
       if (r_field)
       {
         uint16_t ring_id = 0;
         get_uint16_from_field(r_field, msg_data, ring_id);
-        obj.setPointField_uint16(idx, CPointsMap::POINT_FIELD_RING_ID, ring_id);
+        r_buf[idx] = ring_id;
       }
       if (t_field)
       {
@@ -235,7 +306,7 @@ bool mrpt::ros1bridge::fromROS(const sensor_msgs::PointCloud2& msg, CGenericPoin
         }
 
         const float t = static_cast<float>(td);
-        obj.setPointField_float(idx, CPointsMap::POINT_FIELD_TIMESTAMP, t);
+        t_buf[idx] = t;
       }
     }
   }
